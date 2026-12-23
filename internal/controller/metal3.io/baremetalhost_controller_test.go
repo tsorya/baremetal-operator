@@ -11,6 +11,7 @@ import (
 	"time"
 
 	metal3api "github.com/metal3-io/baremetal-operator/apis/metal3.io/v1alpha1"
+	"github.com/metal3-io/baremetal-operator/pkg/features"
 	"github.com/metal3-io/baremetal-operator/pkg/hardwareutils/bmc"
 	"github.com/metal3-io/baremetal-operator/pkg/provisioner"
 	"github.com/metal3-io/baremetal-operator/pkg/provisioner/fixture"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -81,6 +83,13 @@ func newHost(name string, spec *metal3api.BareMetalHostSpec) *metal3api.BareMeta
 		},
 		Spec: *spec,
 	}
+}
+
+func TestPowerOffModeForHostFeatureGateDisabled(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.CurrentFeatureGate, features.FeatureSubHosts, false)
+	host := newSubHostTestHost("power-mode-gate-off")
+	host.Spec.SubHosts = []metal3api.SubHostSpec{{Name: "dpu0", PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent}}
+	assert.Equal(t, metal3api.RebootModeSoft, powerOffModeForHost(host, metal3api.RebootModeSoft))
 }
 
 func newHostFirmwareSettings(host *metal3api.BareMetalHost, conditions []metav1.Condition) *metal3api.HostFirmwareSettings {
@@ -4436,5 +4445,331 @@ func createDockerConfigJSONSecretForTest(t *testing.T, name, ns string, auths ma
 		Data: map[string][]byte{
 			corev1.DockerConfigJsonKey: dockerConfigJSON,
 		},
+	}
+}
+
+func newSubHostTestHost(name string) *metal3api.BareMetalHost {
+	host := newHost(name, &metal3api.BareMetalHostSpec{
+		BMC: metal3api.BMCDetails{
+			Address:         "ipmi://192.168.122.1:6233",
+			CredentialsName: defaultSecretName,
+		},
+		SubHosts: []metal3api.SubHostSpec{{
+			Name: "dpu0",
+			BMC: metal3api.BMCDetails{
+				Address:         "test://dpu0.bmc/",
+				CredentialsName: "dpu0-bmc",
+			},
+			PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent,
+		}},
+	})
+	host.Status.Provisioning.ID = "parent-uuid"
+	return host
+}
+
+func newSubHostTestInfo(host *metal3api.BareMetalHost) *reconcileInfo {
+	return &reconcileInfo{
+		log:     ctrl.Log.WithName("test"),
+		host:    host,
+		request: newRequest(host),
+	}
+}
+
+func TestReconcileSubHostsCreatesAndRemoves(t *testing.T) {
+	fix := &fixture.Fixture{}
+	host := newSubHostTestHost("subhost-create")
+	r := newTestReconcilerWithFixture(t, fix, host)
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	changed, _ := r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, "fixture-dpu0", fix.SubHosts["dpu0"])
+	require.Len(t, host.Status.SubHosts, 1)
+	assert.Equal(t, "fixture-dpu0", host.Status.SubHosts[0].IronicNodeID)
+
+	host.Spec.SubHosts = nil
+	changed, _ = r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Contains(t, fix.DeletedSubHosts, "fixture-dpu0")
+	assert.Empty(t, host.Status.SubHosts)
+}
+
+func TestReconcileSubHostsPassesPowerOffSettings(t *testing.T) {
+	fix := &fixture.Fixture{}
+	host := newSubHostTestHost("subhost-power-settings")
+	host.Spec.SubHosts[0].PowerOffAction = metal3api.SubHostPowerOffActionSoft
+	host.Spec.SubHosts[0].PowerOffStateDetection = metal3api.SubHostPowerOffStateDetectionStandbyOffline
+	r := newTestReconcilerWithFixture(t, fix, host)
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	changed, _ := r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	assert.True(t, changed)
+	require.NotEmpty(t, fix.SubHostCalls)
+	call := fix.SubHostCalls[len(fix.SubHostCalls)-1]
+	assert.Equal(t, metal3api.SubHostPowerOffActionSoft, call.PowerOffAction)
+	assert.Equal(t, metal3api.SubHostPowerOffStateDetectionStandbyOffline, call.PowerOffStateDetection)
+}
+
+func TestReconcileSubHostsUpdatesParentUUID(t *testing.T) {
+	fix := &fixture.Fixture{}
+	host := newSubHostTestHost("subhost-parent")
+	r := newTestReconcilerWithFixture(t, fix, host)
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	_, _ = r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+
+	host.Status.Provisioning.ID = "new-parent-uuid"
+	_, _ = r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+	require.NotEmpty(t, fix.SubHostCalls)
+	assert.Equal(t, "new-parent-uuid", fix.SubHostCalls[len(fix.SubHostCalls)-1].ParentUUID)
+}
+
+func TestDeleteSubHosts(t *testing.T) {
+	fix := &fixture.Fixture{}
+	host := newSubHostTestHost("subhost-delete")
+	host.Status.SubHosts = []metal3api.SubHostStatus{
+		{Name: "dpu0", IronicNodeID: "child-0"},
+		{Name: "dpu1", IronicNodeID: "child-1"},
+	}
+	r := newTestReconcilerWithFixture(t, fix, host)
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	done, err := r.deleteSubHosts(t.Context(), prov, host)
+	require.NoError(t, err)
+	assert.True(t, done)
+	assert.ElementsMatch(t, []string{"child-0", "child-1"}, fix.DeletedSubHosts)
+
+	fix.DeleteSubHostError = errors.New("boom")
+	done, err = r.deleteSubHosts(t.Context(), prov, host)
+	require.Error(t, err)
+	assert.False(t, done)
+}
+
+func TestReconcileSubHostsMissingSecret(t *testing.T) {
+	fix := &fixture.Fixture{}
+	host := newSubHostTestHost("subhost-missing-secret")
+	r := newTestReconcilerWithFixture(t, fix, host)
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	changed, _ := r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+	assert.True(t, changed)
+	require.Len(t, host.Status.SubHosts, 1)
+	assert.NotEmpty(t, host.Status.SubHosts[0].ErrorMessage)
+	assert.Empty(t, fix.SubHosts)
+
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+	changed, _ = r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Empty(t, host.Status.SubHosts[0].ErrorMessage)
+	assert.Equal(t, "fixture-dpu0", fix.SubHosts["dpu0"])
+}
+
+func TestReconcileSubHostsStoresUUIDOnError(t *testing.T) {
+	fix := &fixture.Fixture{
+		EnsureSubHostUUID:  "child-uuid",
+		EnsureSubHostError: errors.New("patch failed"),
+	}
+	host := newSubHostTestHost("subhost-error-uuid")
+	r := newTestReconcilerWithFixture(t, fix, host)
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	changed, _ := r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.NoError(t, err)
+	assert.True(t, changed)
+	require.Len(t, host.Status.SubHosts, 1)
+	assert.Equal(t, "child-uuid", host.Status.SubHosts[0].IronicNodeID)
+	assert.Contains(t, host.Status.SubHosts[0].ErrorMessage, "patch failed")
+}
+
+func TestReconcileSubHostsDeleteFailureKeepsStatus(t *testing.T) {
+	fix := &fixture.Fixture{}
+	host := newSubHostTestHost("subhost-delete-failure")
+	r := newTestReconcilerWithFixture(t, fix, host)
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+
+	prov, err := r.ProvisionerFactory.NewProvisioner(t.Context(), provisioner.BuildHostData(*host, bmc.Credentials{}), nil)
+	require.NoError(t, err)
+
+	_, _ = r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	require.Len(t, host.Status.SubHosts, 1)
+
+	host.Spec.SubHosts = nil
+	fix.DeleteSubHostError = errors.New("locked")
+	changed, _ := r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	assert.True(t, changed)
+	require.Len(t, host.Status.SubHosts, 1)
+	assert.Contains(t, host.Status.SubHosts[0].ErrorMessage, "locked")
+
+	fix.DeleteSubHostError = nil
+	changed, _ = r.reconcileSubHosts(t.Context(), prov, newSubHostTestInfo(host))
+	assert.True(t, changed)
+	assert.Empty(t, host.Status.SubHosts)
+}
+
+func TestReconcileSubHostsWithFeatureGate(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.CurrentFeatureGate, features.FeatureSubHosts, true)
+
+	fix := &fixture.Fixture{PoweredOn: true}
+	host := newSubHostTestHost("subhost-full-reconcile")
+	host.Spec.ExternallyProvisioned = true
+	host.Spec.Online = true
+	host.Status.Provisioning.State = metal3api.StateExternallyProvisioned
+	host.Status.PoweredOn = true
+	r := newTestReconcilerWithFixture(t, fix, host)
+	require.NoError(t, r.Client.Create(t.Context(), newBMCCredsSecret("dpu0-bmc", "User", "Pass")))
+
+	tryReconcile(t, r, host, func(_ *metal3api.BareMetalHost, _ reconcile.Result) bool {
+		return len(fix.SubHosts) > 0
+	})
+
+	assert.Equal(t, "fixture-dpu0", fix.SubHosts["dpu0"])
+	require.Len(t, host.Status.SubHosts, 1)
+	assert.Equal(t, "fixture-dpu0", host.Status.SubHosts[0].IronicNodeID)
+	assert.NotEmpty(t, host.Status.SubHosts[0].CredentialsVersion)
+}
+
+func TestDeleteHostDeletesSubHostsFirst(t *testing.T) {
+	fix := &fixture.Fixture{PoweredOn: true}
+	host := newSubHostTestHost("subhost-delete-order")
+	host.Finalizers = []string{metal3api.BareMetalHostFinalizer}
+	host.Status.Provisioning.State = metal3api.StateProvisioned
+	host.Status.PoweredOn = true
+	host.Status.SubHosts = []metal3api.SubHostStatus{{Name: "dpu0", IronicNodeID: "child-0"}}
+	r := newTestReconcilerWithFixture(t, fix, host)
+
+	require.NoError(t, doDeleteHost(host, r))
+	tryReconcile(t, r, host, func(h *metal3api.BareMetalHost, _ reconcile.Result) bool {
+		return h == nil
+	})
+
+	require.NotEmpty(t, fix.DeleteOrder)
+	assert.Equal(t, "subhost:child-0", fix.DeleteOrder[0])
+	assert.Contains(t, fix.DeleteOrder, "host")
+}
+
+func TestDeleteHostRetriesSubHostDeletion(t *testing.T) {
+	fix := &fixture.Fixture{PoweredOn: true, DeleteSubHostError: errors.New("locked")}
+	host := newSubHostTestHost("subhost-delete-retry")
+	host.Finalizers = []string{metal3api.BareMetalHostFinalizer}
+	host.Status.Provisioning.State = metal3api.StateDeleting
+	host.Status.PoweredOn = true
+	host.Status.SubHosts = []metal3api.SubHostStatus{{Name: "dpu0", IronicNodeID: "child-0"}}
+	r := newTestReconcilerWithFixture(t, fix, host)
+
+	require.NoError(t, doDeleteHost(host, r))
+	_, err := r.Reconcile(t.Context(), newRequest(host))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "locked")
+
+	fix.DeleteSubHostError = nil
+	tryReconcile(t, r, host, func(h *metal3api.BareMetalHost, _ reconcile.Result) bool {
+		return h == nil
+	})
+	require.NotEmpty(t, fix.DeleteOrder)
+	assert.Equal(t, "subhost:child-0", fix.DeleteOrder[0])
+	assert.Contains(t, fix.DeleteOrder, "host")
+}
+
+func TestPowerOffModeForHost(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.CurrentFeatureGate, features.FeatureSubHosts, true)
+	host := newSubHostTestHost("power-mode")
+
+	cases := []struct {
+		name      string
+		subHosts  []metal3api.SubHostSpec
+		requested metal3api.RebootMode
+		want      metal3api.RebootMode
+	}{
+		{name: "no sub-hosts", requested: metal3api.RebootModeSoft, want: metal3api.RebootModeSoft},
+		{
+			name:      "before parent forces hard",
+			subHosts:  []metal3api.SubHostSpec{{Name: "dpu0", PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent}},
+			requested: metal3api.RebootModeSoft,
+			want:      metal3api.RebootModeHard,
+		},
+		{
+			name:      "default policy forces hard",
+			subHosts:  []metal3api.SubHostSpec{{Name: "dpu0"}},
+			requested: metal3api.RebootModeSoft,
+			want:      metal3api.RebootModeHard,
+		},
+		{
+			name: "soft action keeps soft",
+			subHosts: []metal3api.SubHostSpec{{
+				Name:           "dpu0",
+				PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent,
+				PowerOffAction: metal3api.SubHostPowerOffActionSoft,
+			}},
+			requested: metal3api.RebootModeSoft,
+			want:      metal3api.RebootModeSoft,
+		},
+		{
+			name: "soft action with hard request stays hard",
+			subHosts: []metal3api.SubHostSpec{{
+				Name:           "dpu0",
+				PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent,
+				PowerOffAction: metal3api.SubHostPowerOffActionSoft,
+			}},
+			requested: metal3api.RebootModeHard,
+			want:      metal3api.RebootModeHard,
+		},
+		{
+			name: "hard and soft sub-hosts force hard",
+			subHosts: []metal3api.SubHostSpec{
+				{
+					Name:           "dpu0",
+					PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent,
+					PowerOffAction: metal3api.SubHostPowerOffActionSoft,
+				},
+				{
+					Name:           "dpu1",
+					PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent,
+					PowerOffAction: metal3api.SubHostPowerOffActionHard,
+				},
+			},
+			requested: metal3api.RebootModeSoft,
+			want:      metal3api.RebootModeHard,
+		},
+		{
+			name:      "none keeps soft",
+			subHosts:  []metal3api.SubHostSpec{{Name: "dpu0", PowerOffPolicy: metal3api.SubHostPowerOffNone}},
+			requested: metal3api.RebootModeSoft,
+			want:      metal3api.RebootModeSoft,
+		},
+		{
+			name:      "hard stays hard",
+			subHosts:  []metal3api.SubHostSpec{{Name: "dpu0", PowerOffPolicy: metal3api.SubHostPowerOffNone}},
+			requested: metal3api.RebootModeHard,
+			want:      metal3api.RebootModeHard,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host.Spec.SubHosts = tc.subHosts
+			assert.Equal(t, tc.want, powerOffModeForHost(host, tc.requested))
+		})
 	}
 }

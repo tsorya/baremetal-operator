@@ -109,6 +109,21 @@ type Fixture struct {
 	PowerFailed bool
 
 	Health string
+
+	// SubHosts records the sub-host nodes ensured by the fixture.
+	SubHosts map[string]string
+	// DeletedSubHosts records the sub-host node UUIDs deleted by the fixture.
+	DeletedSubHosts []string
+	// SubHostCalls records the SubHostData passed to EnsureSubHost.
+	SubHostCalls []provisioner.SubHostData
+	// DeleteSubHostError is returned by DeleteSubHost when set.
+	DeleteSubHostError error
+	// EnsureSubHostError is returned by EnsureSubHost when set.
+	EnsureSubHostError error
+	// EnsureSubHostUUID overrides the UUID returned by EnsureSubHost.
+	EnsureSubHostUUID string
+	// DeleteOrder records the order of sub-host and host deletions.
+	DeleteOrder []string
 }
 
 // NewProvisioner returns a new Fixture Provisioner.
@@ -362,6 +377,7 @@ func (p *fixtureProvisioner) Delete(_ context.Context) (result provisioner.Resul
 	if !p.state.Deleted {
 		p.log.Info("clearing provisioning id")
 		p.state.Deleted = true
+		p.state.DeleteOrder = append(p.state.DeleteOrder, "host")
 		result.Dirty = true
 		return result, nil
 	}
@@ -455,4 +471,27 @@ func (p *fixtureProvisioner) GetHealth(_ context.Context) string {
 		return ""
 	}
 	return p.state.Health
+}
+
+func (p *fixtureProvisioner) EnsureSubHost(_ context.Context, data provisioner.SubHostData) (string, provisioner.Result, error) {
+	p.state.SubHostCalls = append(p.state.SubHostCalls, data)
+	if p.state.SubHosts == nil {
+		p.state.SubHosts = make(map[string]string)
+	}
+	uuid := "fixture-" + data.Name
+	if p.state.EnsureSubHostUUID != "" {
+		uuid = p.state.EnsureSubHostUUID
+	}
+	p.state.SubHosts[data.Name] = uuid
+	return uuid, provisioner.Result{}, p.state.EnsureSubHostError
+}
+
+func (p *fixtureProvisioner) DeleteSubHost(_ context.Context, data provisioner.SubHostData) (provisioner.Result, error) {
+	id := data.ProvisionerID
+	if id == "" {
+		id = data.Name
+	}
+	p.state.DeletedSubHosts = append(p.state.DeletedSubHosts, id)
+	p.state.DeleteOrder = append(p.state.DeleteOrder, "subhost:"+id)
+	return provisioner.Result{}, p.state.DeleteSubHostError
 }

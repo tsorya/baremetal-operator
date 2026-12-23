@@ -61,6 +61,21 @@ func BuildHostDataNoBMC(host metal3api.BareMetalHost) HostData {
 	}
 }
 
+// SubHostData contains the information needed to create or update the
+// Ironic node for a dependent system.
+type SubHostData struct {
+	Name                           string
+	BMCAddress                     string
+	BMCCredentials                 bmc.Credentials
+	DisableCertificateVerification bool
+	ParentUUID                     string
+	PowerOffPolicy                 metal3api.SubHostPowerOffPolicy
+	PowerOffAction                 metal3api.SubHostPowerOffAction
+	PowerOffStateDetection         metal3api.SubHostPowerOffStateDetection
+	ProvisionerID                  string
+	CredentialsChanged             bool
+}
+
 // Factory is the interface for creating new Provisioner objects.
 type Factory interface {
 	NewProvisioner(ctx context.Context, hostData HostData, publish EventPublisher) (Provisioner, error)
@@ -267,6 +282,15 @@ type Provisioner interface {
 	// Possible values are HealthOK, HealthWarning, HealthCritical, or
 	// empty string if unavailable.
 	GetHealth(ctx context.Context) string
+
+	// EnsureSubHost creates or updates the Ironic node for a sub-host and
+	// returns its UUID. It never changes the sub-host's power state.
+	EnsureSubHost(ctx context.Context, data SubHostData) (uuid string, result Result, err error)
+
+	// DeleteSubHost removes the Ironic node for a sub-host. It uses
+	// data.ProvisionerID when set and otherwise falls back to the node name
+	// derived from data.Name.
+	DeleteSubHost(ctx context.Context, data SubHostData) (result Result, err error)
 }
 
 // Health status values returned by GetHealth().

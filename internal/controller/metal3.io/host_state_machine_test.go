@@ -2174,6 +2174,14 @@ func (m *mockProvisioner) PowerOff(_ context.Context, _ metal3api.RebootMode, _ 
 	return m.getNextResultByMethod("PowerOff"), err
 }
 
+func (m *mockProvisioner) EnsureSubHost(_ context.Context, _ provisioner.SubHostData) (string, provisioner.Result, error) {
+	return "mock-sub-host", provisioner.Result{}, nil
+}
+
+func (m *mockProvisioner) DeleteSubHost(_ context.Context, _ provisioner.SubHostData) (provisioner.Result, error) {
+	return provisioner.Result{}, nil
+}
+
 func (m *mockProvisioner) GetFirmwareSettings(_ context.Context, _ bool) (settings metal3api.SettingsMap, schema map[string]metal3api.SettingSchema, err error) {
 	return
 }

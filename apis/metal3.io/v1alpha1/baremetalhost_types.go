@@ -389,6 +389,85 @@ type BMCDetails struct {
 	DisableCertificateVerification bool `json:"disableCertificateVerification,omitempty"`
 }
 
+// SubHostSpec defines a dependent system that shares the host's power domain.
+type SubHostSpec struct {
+	// Name identifies the sub-host. It must be unique within the BMH.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// BMC defines how to connect to the sub-host's BMC.
+	BMC BMCDetails `json:"bmc"`
+
+	// PowerOffPolicy controls what happens to the sub-host when the host is powered off.
+	// BeforeParent powers the sub-host off before the host.
+	// None leaves the sub-host alone.
+	// +kubebuilder:validation:Enum=BeforeParent;None
+	// +kubebuilder:default:=BeforeParent
+	// +optional
+	PowerOffPolicy SubHostPowerOffPolicy `json:"powerOffPolicy,omitempty"`
+
+	// PowerOffAction controls how the sub-host is powered off.
+	// Hard uses the BMC power-off action.
+	// Soft requests a graceful OS shutdown.
+	// +kubebuilder:validation:Enum=Hard;Soft
+	// +kubebuilder:default:=Hard
+	// +optional
+	PowerOffAction SubHostPowerOffAction `json:"powerOffAction,omitempty"`
+
+	// PowerOffStateDetection controls how Ironic determines that the sub-host
+	// is off. StandbyOffline requires the BMC to report StandbyOffline or
+	// Paused, which is needed for DPUs that report PowerState=Off while their
+	// OS is still running.
+	// +kubebuilder:validation:Enum=Default;StandbyOffline
+	// +kubebuilder:default:=Default
+	// +optional
+	PowerOffStateDetection SubHostPowerOffStateDetection `json:"powerOffStateDetection,omitempty"`
+}
+
+// SubHostPowerOffPolicy is the power-off behavior for a sub-host.
+type SubHostPowerOffPolicy string
+
+const (
+	SubHostPowerOffBeforeParent SubHostPowerOffPolicy = "BeforeParent"
+	SubHostPowerOffNone         SubHostPowerOffPolicy = "None"
+)
+
+// SubHostPowerOffAction is the action used to power off a sub-host.
+type SubHostPowerOffAction string
+
+const (
+	SubHostPowerOffActionHard SubHostPowerOffAction = "Hard"
+	SubHostPowerOffActionSoft SubHostPowerOffAction = "Soft"
+)
+
+// SubHostPowerOffStateDetection controls how Ironic detects that a sub-host
+// has reached the powered-off state.
+type SubHostPowerOffStateDetection string
+
+const (
+	SubHostPowerOffStateDetectionDefault        SubHostPowerOffStateDetection = "Default"
+	SubHostPowerOffStateDetectionStandbyOffline SubHostPowerOffStateDetection = "StandbyOffline"
+)
+
+// SubHostStatus is the observed state of a sub-host.
+type SubHostStatus struct {
+	// Name matches the spec entry.
+	Name string `json:"name"`
+
+	// IronicNodeID is the UUID of the Ironic node for this sub-host.
+	// +optional
+	IronicNodeID string `json:"ironicNodeID,omitempty"`
+
+	// ErrorMessage describes the last reconciliation error, if any.
+	// +optional
+	ErrorMessage string `json:"errorMessage,omitempty"`
+
+	// CredentialsVersion is the resourceVersion of the BMC secret used for
+	// the sub-host's Ironic node.
+	// +optional
+	CredentialsVersion string `json:"credentialsVersion,omitempty"`
+}
+
 // HardwareRAIDVolume defines the desired configuration of volume in hardware RAID.
 type HardwareRAIDVolume struct {
 	// Size of the logical disk to be created in GiB. If unspecified or
@@ -692,6 +771,13 @@ type BareMetalHostSpec struct {
 	// or MAC address of the NIC.
 	// +optional
 	NetworkInterfaces []NetworkInterface `json:"networkInterfaces,omitempty"`
+
+	// SubHosts defines dependent systems that share the host's power domain.
+	// BMO creates an Ironic node for each sub-host but does not manage its power.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	SubHosts []SubHostSpec `json:"subHosts,omitempty"`
 }
 
 // AutomatedCleaningMode is the interface to enable/disable automated cleaning
@@ -948,6 +1034,12 @@ type BareMetalHostStatus struct {
 	// can identify changes to HostNetworkAttachment specs or deletions.
 	// +optional
 	AppliedNetworkAttachmentConfigs []AppliedNetworkAttachmentConfig `json:"appliedNetworkAttachmentConfigs,omitempty"`
+
+	// SubHosts contains the observed state of each sub-host.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	SubHosts []SubHostStatus `json:"subHosts,omitempty"`
 }
 
 // ProvisionStatus holds the state information for a single target.

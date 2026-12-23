@@ -42,12 +42,13 @@ var (
 
 const (
 	// See nodes.Node.PowerState for details.
-	powerOn              = string(nodes.PowerOn)
-	powerOff             = string(nodes.PowerOff)
-	softPowerOff         = string(nodes.SoftPowerOff)
-	powerNone            = "None"
-	nameSeparator        = "~"
-	customDeployPriority = 80
+	powerOn                    = string(nodes.PowerOn)
+	powerOff                   = string(nodes.PowerOff)
+	softPowerOff               = string(nodes.SoftPowerOff)
+	powerNone                  = "None"
+	nameSeparator              = "~"
+	customDeployPriority       = 80
+	customAgentDeployInterface = "custom-agent"
 
 	deployKernelKey  = "deploy_kernel"
 	deployRamdiskKey = "deploy_ramdisk"
@@ -779,7 +780,7 @@ func (p *ironicProvisioner) setDirectDeployUpdateOptsForNode(ironicNode *nodes.N
 	updater.
 		SetInstanceInfoOpts(optValues, ironicNode)
 
-	if ironicNode.DeployInterface == "ramdisk" || ironicNode.DeployInterface == "custom-agent" {
+	if ironicNode.DeployInterface == "ramdisk" || ironicNode.DeployInterface == customAgentDeployInterface {
 		updater.SetTopLevelOpt("deploy_interface", nil, ironicNode.DeployInterface)
 	}
 
@@ -845,7 +846,7 @@ func (p *ironicProvisioner) setCustomDeployUpdateOptsForNode(ironicNode *nodes.N
 
 	updater.
 		SetInstanceInfoOpts(optValues, ironicNode).
-		SetTopLevelOpt("deploy_interface", "custom-agent", ironicNode.DeployInterface)
+		SetTopLevelOpt("deploy_interface", customAgentDeployInterface, ironicNode.DeployInterface)
 }
 
 // getInstanceUpdateOpts constructs InstanceInfo options required to provision a Node in Ironic.
@@ -1007,7 +1008,7 @@ func (p *ironicProvisioner) deployInterface(data provisioner.ManagementAccessDat
 		result = "ramdisk"
 	}
 	if data.HasCustomDeploy {
-		result = "custom-agent"
+		result = customAgentDeployInterface
 	}
 	return result
 }

@@ -662,6 +662,83 @@ spec:
                       appended. The hint must match the actual value exactly.
                     type: string
                 type: object
+              subHosts:
+                description: |-
+                  SubHosts defines dependent systems that share the host's power domain.
+                  BMO creates an Ironic node for each sub-host but does not manage its power.
+                items:
+                  description: SubHostSpec defines a dependent system that shares
+                    the host's power domain.
+                  properties:
+                    bmc:
+                      description: BMC defines how to connect to the sub-host's BMC.
+                      properties:
+                        address:
+                          description: |-
+                            Address holds the URL for accessing the controller on the network.
+                            The scheme part designates the driver to use with the host.
+                          type: string
+                        credentialsName:
+                          description: |-
+                            The name of the secret containing the BMC credentials (requires
+                            keys "username" and "password").
+                          type: string
+                        disableCertificateVerification:
+                          description: |-
+                            DisableCertificateVerification disables verification of server
+                            certificates when using HTTPS to connect to the BMC. This is
+                            required when the server certificate is self-signed, but is
+                            insecure because it allows a man-in-the-middle to intercept the
+                            connection.
+                          type: boolean
+                      required:
+                      - address
+                      - credentialsName
+                      type: object
+                    name:
+                      description: Name identifies the sub-host. It must be unique
+                        within the BMH.
+                      minLength: 1
+                      type: string
+                    powerOffAction:
+                      default: Hard
+                      description: |-
+                        PowerOffAction controls how the sub-host is powered off.
+                        Hard uses the BMC power-off action.
+                        Soft requests a graceful OS shutdown.
+                      enum:
+                      - Hard
+                      - Soft
+                      type: string
+                    powerOffPolicy:
+                      default: BeforeParent
+                      description: |-
+                        PowerOffPolicy controls what happens to the sub-host when the host is powered off.
+                        BeforeParent powers the sub-host off before the host.
+                        None leaves the sub-host alone.
+                      enum:
+                      - BeforeParent
+                      - None
+                      type: string
+                    powerOffStateDetection:
+                      default: Default
+                      description: |-
+                        PowerOffStateDetection controls how Ironic determines that the sub-host
+                        is off. StandbyOffline requires the BMC to report StandbyOffline or
+                        Paused, which is needed for DPUs that report PowerState=Off while their
+                        OS is still running.
+                      enum:
+                      - Default
+                      - StandbyOffline
+                      type: string
+                  required:
+                  - bmc
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               taints:
                 description: |-
                   Taints is the full, authoritative list of taints to apply to
@@ -1590,6 +1667,34 @@ spec:
                   on deprovisioning and is only cleared on successful provisioning or when
                   a new image is specified.
                 type: integer
+              subHosts:
+                description: SubHosts contains the observed state of each sub-host.
+                items:
+                  description: SubHostStatus is the observed state of a sub-host.
+                  properties:
+                    credentialsVersion:
+                      description: |-
+                        CredentialsVersion is the resourceVersion of the BMC secret used for
+                        the sub-host's Ironic node.
+                      type: string
+                    errorMessage:
+                      description: ErrorMessage describes the last reconciliation
+                        error, if any.
+                      type: string
+                    ironicNodeID:
+                      description: IronicNodeID is the UUID of the Ironic node for
+                        this sub-host.
+                      type: string
+                    name:
+                      description: Name matches the spec entry.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               triedCredentials:
                 description: The last credentials we sent to the provisioning backend.
                 properties:
@@ -2221,6 +2326,85 @@ spec:
                       appended. The hint must match the actual value exactly.
                     type: string
                 type: object
+              subHosts:
+                description: |-
+                  subHosts defines dependent systems that share the host's power domain.
+                  BMO creates an Ironic node for each sub-host but does not manage its power.
+                items:
+                  description: SubHostSpec defines a dependent system that shares
+                    the host's power domain.
+                  properties:
+                    bmc:
+                      description: bmc defines how to connect to the sub-host's BMC.
+                      properties:
+                        address:
+                          description: |-
+                            address holds the URL for accessing the controller on the network.
+                            The scheme part designates the driver to use with the host.
+                          minLength: 1
+                          type: string
+                        credentialsName:
+                          description: |-
+                            credentialsName is the name of the secret containing the BMC credentials (requires
+                            keys "username" and "password").
+                          minLength: 1
+                          type: string
+                        disableCertificateVerification:
+                          description: |-
+                            disableCertificateVerification disables verification of server
+                            certificates when using HTTPS to connect to the BMC. This is
+                            required when the server certificate is self-signed, but is
+                            insecure because it allows a man-in-the-middle to intercept the
+                            connection.
+                          type: boolean
+                      required:
+                      - address
+                      - credentialsName
+                      type: object
+                    name:
+                      description: name identifies the sub-host. It must be unique
+                        within the BMH.
+                      minLength: 1
+                      type: string
+                    powerOffAction:
+                      default: Hard
+                      description: |-
+                        powerOffAction controls how the sub-host is powered off.
+                        Hard uses the BMC power-off action.
+                        Soft requests a graceful OS shutdown.
+                      enum:
+                      - Hard
+                      - Soft
+                      type: string
+                    powerOffPolicy:
+                      default: BeforeParent
+                      description: |-
+                        powerOffPolicy controls what happens to the sub-host when the host is powered off.
+                        BeforeParent powers the sub-host off before the host.
+                        None leaves the sub-host alone.
+                      enum:
+                      - BeforeParent
+                      - None
+                      type: string
+                    powerOffStateDetection:
+                      default: Default
+                      description: |-
+                        powerOffStateDetection controls how Ironic determines that the sub-host
+                        is off. StandbyOffline requires the BMC to report StandbyOffline or
+                        Paused, which is needed for DPUs that report PowerState=Off while their
+                        OS is still running.
+                      enum:
+                      - Default
+                      - StandbyOffline
+                      type: string
+                  required:
+                  - bmc
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               taints:
                 description: |-
                   taints is the full, authoritative list of taints to apply to
@@ -2919,6 +3103,35 @@ spec:
                   a new image is specified.
                 format: int32
                 type: integer
+              subHosts:
+                description: subHosts contains the observed state of each sub-host.
+                items:
+                  description: SubHostStatus is the observed state of a sub-host.
+                  properties:
+                    credentialsVersion:
+                      description: |-
+                        credentialsVersion is the resourceVersion of the BMC secret used for
+                        the sub-host's Ironic node.
+                      type: string
+                    errorMessage:
+                      description: errorMessage describes the last reconciliation
+                        error, if any.
+                      type: string
+                    ironicNodeID:
+                      description: ironicNodeID is the UUID of the Ironic node for
+                        this sub-host.
+                      type: string
+                    name:
+                      description: name matches the spec entry.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               triedCredentials:
                 description: triedCredentials is the last credentials we sent to the
                   provisioning backend.

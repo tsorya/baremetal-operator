@@ -256,9 +256,18 @@ func (r *BareMetalHostReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, fmt.Errorf("failed to create provisioner: %w", err)
 	}
 
+	subHostsChanged := false
+	subHostRequeue := time.Duration(0)
+	if features.CurrentFeatureGate.Enabled(features.FeatureSubHosts) && host.DeletionTimestamp.IsZero() {
+		subHostsChanged, subHostRequeue = r.reconcileSubHosts(ctx, prov, info)
+	}
+
 	stateMachine := newHostStateMachine(host, r, prov, haveCreds)
 	actResult := stateMachine.ReconcileState(ctx, info)
 	result, err = actResult.Result()
+	if subHostRequeue > result.RequeueAfter {
+		result.RequeueAfter = subHostRequeue
+	}
 
 	if err != nil {
 		err = fmt.Errorf("action %q failed: %w", initialState, err)
@@ -276,7 +285,7 @@ func (r *BareMetalHostReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	// introduce an infinite loop reconciling the same object over and
 	// over when there is an unrecoverable error (tracked through the
 	// error state of the host).
-	if actResult.Dirty() || conditionsChanged {
+	if actResult.Dirty() || conditionsChanged || subHostsChanged {
 		info.log.Info("saving host status",
 			LogFieldOperationalStatus, host.OperationalStatus(),
 			LogFieldProvisioningState, host.Status.Provisioning.State)
@@ -455,6 +464,24 @@ func (r *BareMetalHostReconciler) credentialsErrorResult(ctx context.Context, er
 	return ctrl.Result{}, fmt.Errorf("an unhandled failure occurred with the BMC secret: %w", err)
 }
 
+// powerOffModeForHost forces a hard power-off when a sub-host uses the
+// default hard action. A soft sub-host can be shut down by Ironic during a
+// soft parent power-off, so it does not need the workaround.
+func powerOffModeForHost(host *metal3api.BareMetalHost, requested metal3api.RebootMode) metal3api.RebootMode {
+	if requested == metal3api.RebootModeHard || !features.CurrentFeatureGate.Enabled(features.FeatureSubHosts) {
+		return requested
+	}
+	for _, subHost := range host.Spec.SubHosts {
+		if subHost.PowerOffPolicy == metal3api.SubHostPowerOffNone {
+			continue
+		}
+		if subHost.PowerOffAction != metal3api.SubHostPowerOffActionSoft {
+			return metal3api.RebootModeHard
+		}
+	}
+	return requested
+}
+
 // hasRebootAnnotation checks for existence of reboot annotations and returns true if at least one exist.
 func hasRebootAnnotation(info *reconcileInfo, expectForce bool) (hasReboot bool, rebootMode metal3api.RebootMode) {
 	rebootMode = metal3api.RebootModeSoft
@@ -612,6 +639,16 @@ func (r *BareMetalHostReconciler) actionDeleting(ctx context.Context, prov provi
 	if !slices.Contains(info.host.Finalizers, metal3api.BareMetalHostFinalizer) {
 		info.log.V(VerbosityLevelDebug).Info("ready to be deleted")
 		return deleteComplete{}
+	}
+
+	if len(info.host.Status.SubHosts) > 0 {
+		done, err := r.deleteSubHosts(ctx, prov, info.host)
+		if err != nil {
+			return actionError{fmt.Errorf("failed to delete sub-hosts: %w", err)}
+		}
+		if !done {
+			return actionContinue{hostErrorRetryDelay}
+		}
 	}
 
 	provResult, err := prov.Delete(ctx)
@@ -1949,7 +1986,7 @@ func (r *BareMetalHostReconciler) manageHostPower(ctx context.Context, prov prov
 		if info.host.Status.ErrorCount > 0 {
 			desiredRebootMode = metal3api.RebootModeHard
 		}
-		provResult, err = prov.PowerOff(ctx, desiredRebootMode, info.host.Status.ErrorType == metal3api.PowerManagementError, info.host.Spec.AutomatedCleaningMode)
+		provResult, err = prov.PowerOff(ctx, powerOffModeForHost(info.host, desiredRebootMode), info.host.Status.ErrorType == metal3api.PowerManagementError, info.host.Spec.AutomatedCleaningMode)
 	}
 	if err != nil {
 		return actionError{fmt.Errorf("failed to change power state: %w", err)}
@@ -2748,6 +2785,149 @@ func (r *BareMetalHostReconciler) getBMCSecretAndSetOwner(ctx context.Context, r
 	}
 
 	return bmcCredsSecret, nil
+}
+
+func (r *BareMetalHostReconciler) subHostCredentials(ctx context.Context, host *metal3api.BareMetalHost, subHost metal3api.SubHostSpec) (*bmc.Credentials, string, error) {
+	if subHost.BMC.CredentialsName == "" {
+		return nil, "", &EmptyBMCSecretError{message: "The sub-host BMC secret reference is empty"}
+	}
+
+	secretManager := r.secretManager(ctx, r.Log)
+	secret, err := secretManager.AcquireSecret(ctx, types.NamespacedName{
+		Name:      subHost.BMC.CredentialsName,
+		Namespace: host.Namespace,
+	}, host, false)
+	if err != nil {
+		return nil, "", err
+	}
+
+	creds := credentialsFromSecret(secret)
+	if err := creds.Validate(); err != nil {
+		return nil, "", err
+	}
+	return creds, secret.ResourceVersion, nil
+}
+
+// reconcileSubHosts ensures the Ironic nodes for the host's sub-hosts exist
+// and are linked to the host. It never changes their power state.
+func (r *BareMetalHostReconciler) reconcileSubHosts(ctx context.Context, prov provisioner.Provisioner, info *reconcileInfo) (bool, time.Duration) {
+	host := info.host
+	if host.Status.Provisioning.ID == "" {
+		return false, 0
+	}
+
+	oldStatus := host.Status.SubHosts
+	existing := make(map[string]metal3api.SubHostStatus, len(oldStatus))
+	for _, status := range oldStatus {
+		existing[status.Name] = status
+	}
+
+	var newStatus []metal3api.SubHostStatus
+	if len(host.Spec.SubHosts) > 0 {
+		newStatus = make([]metal3api.SubHostStatus, 0, len(host.Spec.SubHosts))
+	}
+	var requeueAfter time.Duration
+
+	for _, subHost := range host.Spec.SubHosts {
+		status := existing[subHost.Name]
+		status.Name = subHost.Name
+
+		creds, secretVersion, err := r.subHostCredentials(ctx, host, subHost)
+		if err != nil {
+			status.ErrorMessage = err.Error()
+			newStatus = append(newStatus, status)
+			if requeueAfter == 0 {
+				requeueAfter = hostErrorRetryDelay
+			}
+			continue
+		}
+
+		uuid, result, err := prov.EnsureSubHost(ctx, provisioner.SubHostData{
+			Name:                           subHost.Name,
+			BMCAddress:                     subHost.BMC.Address,
+			BMCCredentials:                 *creds,
+			DisableCertificateVerification: subHost.BMC.DisableCertificateVerification,
+			ParentUUID:                     host.Status.Provisioning.ID,
+			PowerOffPolicy:                 subHost.PowerOffPolicy,
+			PowerOffAction:                 subHost.PowerOffAction,
+			PowerOffStateDetection:         subHost.PowerOffStateDetection,
+			ProvisionerID:                  status.IronicNodeID,
+			CredentialsChanged:             status.CredentialsVersion != secretVersion,
+		})
+		if result.RequeueAfter > requeueAfter {
+			requeueAfter = result.RequeueAfter
+		}
+		switch {
+		case err != nil:
+			if uuid != "" {
+				status.IronicNodeID = uuid
+			}
+			status.ErrorMessage = err.Error()
+			if requeueAfter == 0 {
+				requeueAfter = hostErrorRetryDelay
+			}
+		case result.ErrorMessage != "":
+			if uuid != "" {
+				status.IronicNodeID = uuid
+			}
+			status.ErrorMessage = result.ErrorMessage
+			if requeueAfter == 0 {
+				requeueAfter = hostErrorRetryDelay
+			}
+		default:
+			status.IronicNodeID = uuid
+			status.CredentialsVersion = secretVersion
+			status.ErrorMessage = ""
+		}
+		newStatus = append(newStatus, status)
+	}
+
+	specNames := make(map[string]bool, len(host.Spec.SubHosts))
+	for _, subHost := range host.Spec.SubHosts {
+		specNames[subHost.Name] = true
+	}
+	for _, status := range oldStatus {
+		if specNames[status.Name] {
+			continue
+		}
+		result, err := prov.DeleteSubHost(ctx, provisioner.SubHostData{
+			Name:          status.Name,
+			ProvisionerID: status.IronicNodeID,
+		})
+		if result.RequeueAfter > requeueAfter {
+			requeueAfter = result.RequeueAfter
+		}
+		if err != nil || result.ErrorMessage != "" {
+			if err != nil {
+				status.ErrorMessage = err.Error()
+			} else {
+				status.ErrorMessage = result.ErrorMessage
+			}
+			if requeueAfter == 0 {
+				requeueAfter = hostErrorRetryDelay
+			}
+			newStatus = append(newStatus, status)
+		}
+	}
+
+	host.Status.SubHosts = newStatus
+	return !apiequality.Semantic.DeepEqual(oldStatus, newStatus), requeueAfter
+}
+
+func (r *BareMetalHostReconciler) deleteSubHosts(ctx context.Context, prov provisioner.Provisioner, host *metal3api.BareMetalHost) (bool, error) {
+	for _, status := range host.Status.SubHosts {
+		result, err := prov.DeleteSubHost(ctx, provisioner.SubHostData{
+			Name:          status.Name,
+			ProvisionerID: status.IronicNodeID,
+		})
+		if err != nil {
+			return false, err
+		}
+		if result.ErrorMessage != "" {
+			return false, errors.New(result.ErrorMessage)
+		}
+	}
+	return true, nil
 }
 
 // acquirePreprovisioningNetworkDataSecret claims the Secret referenced by

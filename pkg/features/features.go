@@ -23,12 +23,14 @@ import (
 const (
 	FeatureHostClaims       featuregate.Feature = "HostClaims"
 	FeatureIronicNetworking featuregate.Feature = "IronicNetworking"
+	FeatureSubHosts         featuregate.Feature = "SubHosts"
 )
 
 var (
 	availableFeatures = map[featuregate.Feature]featuregate.FeatureSpec{
 		FeatureIronicNetworking: {Default: false, PreRelease: featuregate.Beta},
 		FeatureHostClaims:       {Default: false, PreRelease: featuregate.Alpha},
+		FeatureSubHosts:         {Default: false, PreRelease: featuregate.Alpha},
 	}
 
 	CurrentFeatureGate = featuregate.NewFeatureGate()

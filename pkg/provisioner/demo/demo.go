@@ -346,3 +346,11 @@ func (p *demoProvisioner) HasPowerFailure(_ context.Context) bool {
 func (p *demoProvisioner) GetHealth(_ context.Context) string {
 	return ""
 }
+
+func (p *demoProvisioner) EnsureSubHost(_ context.Context, data provisioner.SubHostData) (string, provisioner.Result, error) {
+	return "demo-" + data.Name, provisioner.Result{}, nil
+}
+
+func (p *demoProvisioner) DeleteSubHost(_ context.Context, _ provisioner.SubHostData) (provisioner.Result, error) {
+	return provisioner.Result{}, nil
+}

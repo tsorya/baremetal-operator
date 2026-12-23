@@ -99,6 +99,46 @@ func (webhook *BareMetalHost) validateHost(host *metal3api.BareMetalHost) []erro
 		}
 	}
 
+	errs = append(errs, validateSubHosts(host)...)
+
+	return errs
+}
+
+func validateSubHosts(host *metal3api.BareMetalHost) []error {
+	var errs []error
+	seen := map[string]bool{}
+	for _, subHost := range host.Spec.SubHosts {
+		if subHost.Name == "" {
+			errs = append(errs, errors.New("sub-host name is required"))
+		}
+		if seen[subHost.Name] {
+			errs = append(errs, fmt.Errorf("duplicate sub-host name %q", subHost.Name))
+		}
+		seen[subHost.Name] = true
+		if subHost.BMC.Address == "" {
+			errs = append(errs, fmt.Errorf("sub-host %q: address is required", subHost.Name))
+		} else if _, err := bmc.NewAccessDetails(subHost.BMC.Address, subHost.BMC.DisableCertificateVerification); err != nil {
+			errs = append(errs, fmt.Errorf("sub-host %q: %w", subHost.Name, err))
+		}
+		if subHost.BMC.CredentialsName == "" {
+			errs = append(errs, fmt.Errorf("sub-host %q: credentialsName is required", subHost.Name))
+		}
+		switch subHost.PowerOffPolicy {
+		case "", metal3api.SubHostPowerOffBeforeParent, metal3api.SubHostPowerOffNone:
+		default:
+			errs = append(errs, fmt.Errorf("sub-host %q: invalid powerOffPolicy %q", subHost.Name, subHost.PowerOffPolicy))
+		}
+		switch subHost.PowerOffAction {
+		case "", metal3api.SubHostPowerOffActionHard, metal3api.SubHostPowerOffActionSoft:
+		default:
+			errs = append(errs, fmt.Errorf("sub-host %q: invalid powerOffAction %q", subHost.Name, subHost.PowerOffAction))
+		}
+		switch subHost.PowerOffStateDetection {
+		case "", metal3api.SubHostPowerOffStateDetectionDefault, metal3api.SubHostPowerOffStateDetectionStandbyOffline:
+		default:
+			errs = append(errs, fmt.Errorf("sub-host %q: invalid powerOffStateDetection %q", subHost.Name, subHost.PowerOffStateDetection))
+		}
+	}
 	return errs
 }
 

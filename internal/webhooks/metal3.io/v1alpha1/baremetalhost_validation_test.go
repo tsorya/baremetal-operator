@@ -1488,3 +1488,114 @@ func TestNetworkInterfaceGetKey(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateSubHosts(t *testing.T) {
+	newHost := func() *metal3api.BareMetalHost {
+		return &metal3api.BareMetalHost{
+			Spec: metal3api.BareMetalHostSpec{
+				SubHosts: []metal3api.SubHostSpec{
+					{
+						Name: "dpu0",
+						BMC: metal3api.BMCDetails{
+							Address:         "ipmi://192.168.1.1:623",
+							CredentialsName: "dpu0-bmc",
+						},
+						PowerOffPolicy: metal3api.SubHostPowerOffBeforeParent,
+					},
+					{
+						Name: "dpu1",
+						BMC: metal3api.BMCDetails{
+							Address:         "ipmi://192.168.1.2:623",
+							CredentialsName: "dpu1-bmc",
+						},
+						PowerOffPolicy: metal3api.SubHostPowerOffNone,
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*metal3api.BareMetalHost)
+		want   string
+	}{
+		{
+			name:   "valid",
+			mutate: func(*metal3api.BareMetalHost) {},
+		},
+		{
+			name: "duplicate name",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[1].Name = "dpu0"
+			},
+			want: `duplicate sub-host name "dpu0"`,
+		},
+		{
+			name: "empty name",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].Name = ""
+			},
+			want: "sub-host name is required",
+		},
+		{
+			name: "empty address",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].BMC.Address = ""
+			},
+			want: `sub-host "dpu0": address is required`,
+		},
+		{
+			name: "empty credentials name",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].BMC.CredentialsName = ""
+			},
+			want: `sub-host "dpu0": credentialsName is required`,
+		},
+		{
+			name: "invalid policy",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].PowerOffPolicy = "Sometimes"
+			},
+			want: `sub-host "dpu0": invalid powerOffPolicy "Sometimes"`,
+		},
+		{
+			name: "valid soft power off",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].PowerOffAction = metal3api.SubHostPowerOffActionSoft
+				host.Spec.SubHosts[0].PowerOffStateDetection = metal3api.SubHostPowerOffStateDetectionStandbyOffline
+			},
+		},
+		{
+			name: "invalid power off action",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].PowerOffAction = "Sometimes"
+			},
+			want: `sub-host "dpu0": invalid powerOffAction "Sometimes"`,
+		},
+		{
+			name: "invalid power off state detection",
+			mutate: func(host *metal3api.BareMetalHost) {
+				host.Spec.SubHosts[0].PowerOffStateDetection = "Sometimes"
+			},
+			want: `sub-host "dpu0": invalid powerOffStateDetection "Sometimes"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			host := newHost()
+			tt.mutate(host)
+			errs := validateSubHosts(host)
+			if tt.want == "" {
+				if len(errs) != 0 {
+					t.Fatalf("expected no errors, got %v", errs)
+				}
+				return
+			}
+			if !errorArrContains(errs, tt.want) {
+				t.Fatalf("expected error %q, got %v", tt.want, errs)
+			}
+		})
+	}
+}
